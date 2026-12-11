@@ -1,0 +1,13 @@
+# Community moderation configuration
+#
+# Consumed by .github/workflows/*.yml via grep — keep entries flat
+# (single `key: value` lines, no nesting).
+
+# Comma-separated domains that immediately mark a post as spam
+spam_blocklist_domains: ""
+
+# Body shorter than this (chars) + external links + first-time author => spam
+spam_short_body_chars: 200
+
+# Days of inactivity after which answered discussions are locked
+answered_lock_days: 14

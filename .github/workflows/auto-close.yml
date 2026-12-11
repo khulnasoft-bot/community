@@ -1,46 +1,81 @@
 name: New Discussion Auto-lock
-# automatically lock and close new discussion posts
+# automatically lock and close new discussion posts;
+# posts matching spam signals get a spam notice instead of the migration notice
 
 on:
   discussion:
     types: [created]
 
 permissions:
+  contents: read
   discussions: write
 
 jobs:
   lock_discussion:
     runs-on: ubuntu-latest
     steps:
-      - name: Close and lock discussion
+      - uses: actions/checkout@v4
+      - name: Score discussion for spam
+        id: score
+        env:
+          TITLE: ${{ github.event.discussion.title }}
+          BODY: ${{ github.event.discussion.body }}
+          AUTHOR_ASSOCIATION: ${{ github.event.discussion.author_association }}
         run: |
-          lockSucceeded="$(gh api graphql -F discussionId=$DISCUSSION_ID -f query='
-          mutation lock($discussionId:ID!) {
-            addDiscussionComment(input:{discussionId:$discussionId, body:"This discussion was automatically closed because the community moved to [khulnasoft.community](${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }})"}) {
-              comment{
-                url
-              }
-            }
-            closeDiscussion(input: {discussionId:$discussionId, reason: OUTDATED}) {
-              discussion {
-                url
-                stateReason
-              }
-            }
-            lockLockable(input: {lockableId:$discussionId}) {
-              actor {
-                login
-              }
-              lockedRecord {
-                activeLockReason
-                locked
-              }
-            }
-          }
-          ' --jq '.data.lockLockable.lockedRecord.locked')"
+          set -u
+          text="$TITLE $BODY"
+          links=$(printf '%s' "$text" | grep -oE 'https?://[^[:space:])>]+' | wc -l | tr -d ' ')
 
-          echo "LOCKED =" $lockSucceeded
-          echo '${{ github.event.discussion.html_url }}'
+          blocked=0
+          while IFS= read -r domain; do
+            [ -n "$domain" ] && [[ "$text" == *"$domain"* ]] && blocked=1
+          done <<< "$(grep '^spam_blocklist_domains:' .github/moderation.yaml | sed -E 's/^[^:]+:[[:space:]]*//' | tr -d '"'"'"' ' | tr ',' '\n')"
+
+          first_timer=0
+          case "$AUTHOR_ASSOCIATION" in
+            NONE|FIRST_TIME_CONTRIBUTOR|FIRST_TIMER) first_timer=1 ;;
+          esac
+
+          short_body_chars=$(grep '^spam_short_body_chars:' .github/moderation.yaml | grep -oE '[0-9]+' | head -1)
+          short_body_chars=${short_body_chars:-200}
+          short=0
+          [ "${#BODY}" -lt "$short_body_chars" ] && short=1
+
+          spam=0
+          if [ "$blocked" = 1 ] || { [ "$links" -gt 0 ] && [ "$short" = 1 ] && [ "$first_timer" = 1 ]; }; then
+            spam=1
+          fi
+          echo "spam=$spam links=$links blocked=$blocked first_timer=$first_timer short=$short" >> "$GITHUB_OUTPUT"
+      - name: Close and lock discussion
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISCUSSION_ID: ${{ github.event.discussion.node_id }}
+          SPAM: ${{ steps.score.outputs.spam }}
+          COMMUNITY_URL: ${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}
+        run: |
+          if [ "$SPAM" = "1" ]; then
+            body="This discussion was automatically closed as spam. If you believe this is a mistake, please contact the maintainers."
+            reason=SPAM
+          else
+            body="This discussion was automatically closed because the community moved to [khulnasoft.community]($COMMUNITY_URL)"
+            reason=OUTDATED
+          fi
+          result=$(gh api graphql \
+            -F discussionId="$DISCUSSION_ID" \
+            -F body="$body" \
+            -F reason="$reason" \
+            -f query='
+              mutation($discussionId: ID!, $body: String!, $reason: DiscussionCloseReason!) {
+                addDiscussionComment(input: {discussionId: $discussionId, body: $body}) {
+                  comment { url }
+                }
+                closeDiscussion(input: {discussionId: $discussionId, reason: $reason}) {
+                  discussion { url stateReason }
+                }
+                lockLockable(input: {lockableId: $discussionId}) {
+                  lockedRecord { activeLockReason locked }
+                }
+              }
+            ' --jq '.data.lockLockable.lockedRecord.locked')
+          echo "LOCKED = $result"
+          echo "${{ github.event.discussion.html_url }}"

@@ -1,0 +1,63 @@
+name: Discussion Labels
+# applies a category label from the chosen discussion template plus
+# needs-moderation for suspicious (but not spam) first-time posts
+
+on:
+  discussion:
+    types: [created]
+
+permissions:
+  contents: read
+  discussions: write
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute labels
+        id: labels
+        env:
+          BODY: ${{ github.event.discussion.body }}
+          TITLE: ${{ github.event.discussion.title }}
+          CATEGORY: ${{ github.event.discussion.category.slug }}
+          AUTHOR_ASSOCIATION: ${{ github.event.discussion.author_association }}
+        run: |
+          set -u
+          labels="category-${CATEGORY:-general}"
+          case "$AUTHOR_ASSOCIATION" in
+            NONE|FIRST_TIME_CONTRIBUTOR|FIRST_TIMER)
+              links=$(printf '%s' "$TITLE $BODY" | grep -oE 'https?://[^[:space:])>]+' | wc -l | tr -d ' ')
+              short_body_chars=$(grep '^spam_short_body_chars:' .github/moderation.yaml | grep -oE '[0-9]+' | head -1)
+              short_body_chars=${short_body_chars:-200}
+              if [ "$links" -gt 0 ] && [ "${#BODY}" -lt "$short_body_chars" ]; then
+                labels="$labels needs-moderation"
+              fi
+              ;;
+          esac
+          echo "list=$labels" >> "$GITHUB_OUTPUT"
+      - name: Apply labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCUSSION_ID: ${{ github.event.discussion.node_id }}
+          LABELS: ${{ steps.labels.outputs.list }}
+        run: |
+          label_ids=""
+          for label in $LABELS; do
+            gh label create "$label" --repo "$GITHUB_REPOSITORY" \
+              --color "0e8a16" --description "Auto-applied by discussion-labels workflow" --force >/dev/null
+            id=$(gh api "repos/$GITHUB_REPOSITORY/labels/$(jq -rn --arg l "$label" '$l|@uri')" --jq '.node_id')
+            label_ids="$label_ids,\"$id\""
+          done
+          label_ids="[${label_ids#,}]"
+          gh api graphql \
+            -F labelableId="$DISCUSSION_ID" \
+            -F labelIds="$label_ids" \
+            -f query='
+              mutation($labelableId: ID!, $labelIds: [ID!]!) {
+                addLabelsToLabelable(input: {labelableId: $labelableId, labelIds: $labelIds}) {
+                  labelable { ... on Discussion { number title } }
+                }
+              }
+            ' || echo "::warning::Failed to apply labels $LABELS"

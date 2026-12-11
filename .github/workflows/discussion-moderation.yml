@@ -1,0 +1,65 @@
+name: Lock Answered Stale Discussions
+# locks Q&A discussions with a chosen answer that have had no activity
+# for answered_lock_days (see .github/moderation.yaml); runs daily
+
+on:
+  schedule:
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  discussions: write
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lock stale answered discussions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMUNITY_URL: ${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}
+        run: |
+          days=$(grep '^answered_lock_days:' .github/moderation.yaml | grep -oE '[0-9]+' | head -1)
+          days=${days:-14}
+          cutoff=$(date -u -d "-${days} days" +%Y-%m-%d)
+          query="repo:$GITHUB_REPOSITORY is:discussion is:open is:answered updated:<$cutoff sort:updated-asc"
+
+          discussions=$(gh api graphql \
+            -F searchQuery="$query" \
+            -f query='
+              query staleAnswered($searchQuery: String!) {
+                search(query: $searchQuery, type: DISCUSSION, first: 20) {
+                  nodes {
+                    ... on Discussion {
+                      id
+                      title
+                      url
+                      updatedAt
+                    }
+                  }
+                }
+              }
+            ' --jq '.data.search.nodes')
+
+          count=$(jq 'length' <<< "$discussions")
+          echo "Found $count answered discussions inactive since $cutoff"
+
+          body="This discussion was automatically locked because the accepted answer has been inactive for ${days} days. For follow-ups, please visit [khulnasoft.community](${COMMUNITY_URL})."
+          for id in $(jq -r '.[].id' <<< "$discussions"); do
+            result=$(gh api graphql \
+              -F discussionId="$id" \
+              -F body="$body" \
+              -f query='
+                mutation($discussionId: ID!, $body: String!) {
+                  addDiscussionComment(input: {discussionId: $discussionId, body: $body}) {
+                    comment { url }
+                  }
+                  lockLockable(input: {lockableId: $discussionId}) {
+                    lockedRecord { locked }
+                  }
+                }
+              ' --jq '.data.lockLockable.lockedRecord.locked' 2>/dev/null || echo "failed")
+            echo "Locked $id: $result"
+          done
