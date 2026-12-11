@@ -1,0 +1,50 @@
+name: First-time Contributor Welcome
+# welcomes first-time contributors on issues, PRs, and discussions
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+  discussion:
+    types: [created]
+
+permissions:
+  issues: write
+  pull-requests: write
+  discussions: write
+
+jobs:
+  welcome:
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'issues' && contains(fromJSON('["NONE","FIRST_TIMER","FIRST_TIME_CONTRIBUTOR"]'), github.event.issue.author_association)) ||
+      (github.event_name == 'pull_request' && contains(fromJSON('["NONE","FIRST_TIMER","FIRST_TIME_CONTRIBUTOR"]'), github.event.pull_request.author_association)) ||
+      (github.event_name == 'discussion' && contains(fromJSON('["NONE","FIRST_TIMER","FIRST_TIME_CONTRIBUTOR"]'), github.event.discussion.author_association))
+    steps:
+      - name: Post welcome comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DISCUSSION_ID: ${{ github.event.discussion.node_id }}
+          AUTHOR: ${{ github.event.comment.user.login || github.event.issue.user.login || github.event.pull_request.user.login || github.event.discussion.user.login }}
+          COMMUNITY_URL: ${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}
+        run: |
+          body="Welcome @${AUTHOR}! Thanks for contributing to KhulnaSoft. Note that community discussions have moved to [khulnasoft.community]($COMMUNITY_URL) — for questions and ideas, please continue the conversation there."
+          if [ "$EVENT_NAME" = "discussion" ]; then
+            gh api graphql \
+              -F discussionId="$DISCUSSION_ID" \
+              -F body="$body" \
+              -f query='
+                mutation($discussionId: ID!, $body: String!) {
+                  addDiscussionComment(input: {discussionId: $discussionId, body: $body}) {
+                    comment { url }
+                  }
+                }
+              '
+          else
+            number="${ISSUE_NUMBER:-$PR_NUMBER}"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" >/dev/null
+          fi

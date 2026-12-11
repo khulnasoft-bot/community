@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Copyright Authors of KhulnaSoft
+# SPDX-License-Identifier: Apache-2.0
+
+# Sync ladder/teams/<name>.yaml member lists into GitHub org teams.
+#
+# Usage:
+#   sync-ladder <org> <team> [--prune]   sync one team
+#   sync-ladder <org> --all [--prune]    sync every ladder/teams/*.yaml
+#
+# Team <name> maps to org team slug <name>. Requires a token with
+# admin:org scope (e.g. GH_TOKEN or `gh auth login --scopes admin:org`).
+#
+# --prune also removes org team members not listed in the YAML.
+
+set -eu
+set -o pipefail
+
+GITHUB_API_VERSION="2022-11-28"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LADDER_TEAMS_DIR="$SCRIPT_DIR/../ladder/teams"
+
+req_tools=("jq" "gh")
+
+fail() {
+    >&2 echo "$@"
+    exit 1
+}
+
+check_args() {
+    if [ $# -lt 2 ]; then
+        fail "usage: $0 <org> <team|--all> [--prune]"
+    fi
+}
+
+check_exists() {
+    set +e
+    command -v "$1" >/dev/null
+    if [ $? -ne 0 ]; then
+        fail "Cannot find '$1' in path, exiting"
+    fi
+    set -e
+}
+
+# $1 - team yaml file; prints member logins
+team_members() {
+    grep '^- ' "$1" | sed 's/^- //' | sort -u
+}
+
+# $1 - org, $2 - team slug; prints current member logins (paginated)
+org_team_members() {
+    local org="$1" team="$2"
+    local members=""
+    local page=1
+    while :; do
+        local batch
+        batch=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: $GITHUB_API_VERSION" \
+            "/orgs/$org/teams/$team/members?per_page=100&page=$page" \
+            | jq -r '.[].login') || fail "cannot list members of @$org/$team (does the team exist?)"
+        [ -z "$batch" ] && break
+        members="$members"$'\n'"$batch"
+        [ "$(wc -l <<< "$batch")" -lt 100 ] && break
+        page=$((page + 1))
+    done
+    echo "$members" | sed '/^$/d' | sort -u
+}
+
+# $1 - org, $2 - team slug; creates the team if missing
+ensure_team() {
+    gh api -X PUT \
+        -H "Accept: application/vnd.github+json" \
+        -H "X-GitHub-Api-Version: $GITHUB_API_VERSION" \
+        "/orgs/$1/teams/$2" \
+        -f name="$2" \
+        -f description="Managed by ladder/ in khulnasoft/community" \
+        -f privacy=closed >/dev/null
+}
+
+# $1 - org, $2 - team, $3 - login, $4 - add|remove
+set_membership() {
+    local org="$1" team="$2" user="$3" action="$4"
+    if [ "$action" = "add" ]; then
+        gh api -X PUT \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: $GITHUB_API_VERSION" \
+            "/orgs/$org/teams/$team/memberships/$user" \
+            -f role=member >/dev/null
+    else
+        gh api -X DELETE \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: $GITHUB_API_VERSION" \
+            "/orgs/$org/teams/$team/memberships/$user" >/dev/null
+    fi
+}
+
+# $1 - org, $2 - team slug, $3 - yaml file, $4 - prune flag ("yes"/"no")
+sync_team() {
+    local org="$1" team="$2" file="$3" prune="$4"
+    ensure_team "$org" "$team"
+
+    local desired current
+    desired=$(team_members "$file")
+    current=$(org_team_members "$org" "$team")
+
+    local to_add to_remove
+    to_add=$(comm -23 <(echo "$desired") <(echo "$current"))
+    to_remove=$(comm -13 <(echo "$desired") <(echo "$current"))
+
+    for user in $to_add; do
+        >&2 echo "adding @$user to @$org/$team"
+        set_membership "$org" "$team" "$user" add
+    done
+    if [ "$prune" = "yes" ]; then
+        for user in $to_remove; do
+            >&2 echo "removing @$user from @$org/$team"
+            set_membership "$org" "$team" "$user" remove
+        done
+    elif [ -n "$to_remove" ]; then
+        >&2 echo "note: not in ladder (use --prune to remove): $(echo "$to_remove" | tr '\n' ' ')"
+    fi
+    >&2 echo "synced @$org/$team"
+}
+
+main() {
+    check_args "$@"
+    for tool in ${req_tools[@]}; do
+        check_exists $tool
+    done
+
+    local org="$1" target="$2" prune="no"
+    [ "${3:-}" = "--prune" ] && prune="yes"
+
+    if [ "$target" = "--all" ]; then
+        local f name
+        for f in "$LADDER_TEAMS_DIR"/*.yaml; do
+            name=$(basename "$f" .yaml)
+            sync_team "$org" "$name" "$f" "$prune"
+        done
+    else
+        sync_team "$org" "$target" "$LADDER_TEAMS_DIR/$target.yaml" "$prune"
+    fi
+}
+
+main "$@"

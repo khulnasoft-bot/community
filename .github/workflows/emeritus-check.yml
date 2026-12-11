@@ -1,0 +1,51 @@
+name: Emeritus Member Check
+# monthly scan for ladder members with no public activity in 90 days;
+# opens a proposal issue — demotion is always human-approved
+
+on:
+  schedule:
+    - cron: '0 9 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find inactive members
+        id: inactive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          inactive=$(./tools/find-inactive-members 90)
+          if [ -z "$inactive" ]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Proposed emeritus members"
+              echo
+              echo "These ladder members have had no public GitHub activity in 90 days."
+              echo "Review each one, then demote approved members by removing them from"
+              echo "the relevant org team (or adding them to \`ladder/emeritus_members.yaml\`)."
+              echo
+              echo '```'
+              echo "$inactive"
+              echo '```'
+              echo
+              echo "Note: only public activity is visible — verify manually before acting."
+            } > proposal.md
+          fi
+      - name: Open proposal issue
+        if: steps.inactive.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          month=$(date -u +%Y-%m)
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Emeritus proposal $month" \
+            --body-file proposal.md
