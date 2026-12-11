@@ -1,0 +1,77 @@
+name: Weekly Community Digest
+# summarizes new discussions from the past week and delivers them to
+# COMMUNITY_WEBHOOK_URL (Slack-compatible) or a GitHub issue as fallback
+
+on:
+  schedule:
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  discussions: read
+  issues: write
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect new discussions
+        id: collect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          since=$(date -u -d '7 days ago' +%Y-%m-%d)
+          query="repo:$GITHUB_REPOSITORY is:discussion created:>=$since sort:created-desc"
+          nodes=$(gh api graphql \
+            -F searchQuery="$query" \
+            -f query='
+              query recentDiscussions($searchQuery: String!) {
+                search(query: $searchQuery, type: DISCUSSION, first: 50) {
+                  nodes {
+                    ... on Discussion {
+                      title
+                      url
+                      createdAt
+                      comments { totalCount }
+                      author { login }
+                    }
+                  }
+                }
+              }
+            ' --jq '.data.search.nodes')
+          echo "$nodes" > discussions.json
+          echo "count=$(jq 'length' <<< "$nodes")" >> "$GITHUB_OUTPUT"
+      - name: Build digest body
+        id: build
+        env:
+          COMMUNITY_URL: ${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}
+        run: |
+          count="${{ steps.collect.outputs.count }}"
+          if [ "$count" -eq 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          body=$(jq -r --arg site "$COMMUNITY_URL" '
+            "*Community digest — last 7 days* (\(length) new discussions)\n\n" +
+            (map("- [\(.title)](\(.url)) — @\(.author.login), \(.comments.totalCount) comments, \(.createdAt[:10])") | join("\n")) +
+            "\n\nThese discussions were auto-closed; please route users to " + $site
+          ' discussions.json)
+          echo "$body" > digest.txt
+          # Slack-compatible webhook payload
+          jq -n --rawfile text digest.txt '{text: $text}' > payload.json
+      - name: Deliver digest
+        if: steps.build.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WEBHOOK_URL: ${{ secrets.COMMUNITY_WEBHOOK_URL }}
+        run: |
+          if [ -n "$WEBHOOK_URL" ]; then
+            curl -fsS -X POST -H 'Content-Type: application/json' \
+              --data @payload.json "$WEBHOOK_URL"
+          else
+            week=$(date -u +%Y-W%V)
+            gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Community digest $week" \
+              --body-file digest.txt
+          fi

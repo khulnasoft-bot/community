@@ -1,0 +1,48 @@
+name: Migration Redirect Log
+# logs every new discussion to a pinned triage issue so the community team
+# can follow up on khulnasoft.community; pairs with auto-close.yml
+
+on:
+  discussion:
+    types: [created]
+
+permissions:
+  discussions: read
+  issues: write
+
+jobs:
+  log_discussion:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Find or create migration log issue
+        id: logissue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+            --search 'in:title "Migration log" is:open' \
+            --state open --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Community migration log" \
+              --body "Auto-generated log of discussions posted to this repo since the migration to [khulnasoft.community](${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}). Maintainers triage these entries and route users to the right channel.")
+            num=$(echo "$url" | grep -oE '[0-9]+$')
+          fi
+          echo "number=$num" >> "$GITHUB_OUTPUT"
+      - name: Append discussion to log
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCUSSION_TITLE: ${{ github.event.discussion.title }}
+          DISCUSSION_URL: ${{ github.event.discussion.html_url }}
+          DISCUSSION_AUTHOR: ${{ github.event.discussion.user.login }}
+          DISCUSSION_BODY: ${{ github.event.discussion.body }}
+          LOG_ISSUE: ${{ steps.logissue.outputs.number }}
+        run: |
+          excerpt="${DISCUSSION_BODY:0:2000}"
+          body=$(jq -n \
+            --arg title "$DISCUSSION_TITLE" \
+            --arg url "$DISCUSSION_URL" \
+            --arg author "$DISCUSSION_AUTHOR" \
+            --arg text "$excerpt" \
+            '"**New discussion:** \($title)\n- Author: @\($author)\n- Link: \($url)\n\n> \($text | gsub("\n"; "\n> "))"')
+          gh issue comment "$LOG_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$body"
