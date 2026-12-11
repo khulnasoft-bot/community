@@ -5,15 +5,18 @@ on:
   discussion:
     types: [created]
 
+permissions:
+  discussions: write
+
 jobs:
   lock_discussion:
     runs-on: ubuntu-latest
     steps:
       - name: Close and lock discussion
         run: |
-          lockSucceeded="$(gh api graphql -F discussionId=$DISCUSSION_ID -f query=' 
+          lockSucceeded="$(gh api graphql -F discussionId=$DISCUSSION_ID -f query='
           mutation lock($discussionId:ID!) {
-            addDiscussionComment(input:{discussionId:$discussionId, body:"This discussion was automatically closed because the community moved to [khulnasoft.community](https://khulnasoft.community)"}) {
+            addDiscussionComment(input:{discussionId:$discussionId, body:"This discussion was automatically closed because the community moved to [khulnasoft.community](${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }})"}) {
               comment{
                 url
               }
@@ -23,7 +26,7 @@ jobs:
                 url
                 stateReason
               }
-            } 
+            }
             lockLockable(input: {lockableId:$discussionId}) {
               actor {
                 login
@@ -37,7 +40,7 @@ jobs:
           ' --jq '.data.lockLockable.lockedRecord.locked')"
 
           echo "LOCKED =" $lockSucceeded
-          echo '${{ github.event.discussion.number }}' | jq -r '"https://github.com/khulnasoft/community/discussions/\(.)"'
+          echo '${{ github.event.discussion.html_url }}'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISCUSSION_ID: ${{ github.event.discussion.node_id }}

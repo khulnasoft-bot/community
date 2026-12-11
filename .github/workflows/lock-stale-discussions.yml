@@ -2,10 +2,13 @@ name: Auto Lock Stale Discussions
 # lock discussions that have not been updated in 30 days,
 # starting with oldest, and running once per day
 
-on: 
+on:
  schedule:
-    - cron: '45 * * * *'
+    - cron: '15 6 * * *'
  workflow_dispatch:
+
+permissions:
+  discussions: write
 
 jobs:
   close_discussion:
@@ -38,7 +41,7 @@ jobs:
          echo "$DISCUSSIONS_TO_LOCK" | jq -r '"Closing \(length) stale discussions: "'
          for id in $(jq -r '.[].id' <<< "$DISCUSSIONS_TO_LOCK")
          do
-           lockSucceeded="$(gh api graphql -F discussionId=$id -f query=' 
+           lockSucceeded="$(gh api graphql -F discussionId=$id -f query='
             mutation lock($discussionId:ID!) {
               lockLockable(input: {lockableId:$discussionId}) {
                 actor {
@@ -49,7 +52,7 @@ jobs:
                   locked
                 }
               }
-              addDiscussionComment(input: {discussionId: $discussionId, body: "This discussion was automatically locked because the community moved to a new site. Please join us at [khulnasoft.community](https://khulnasoft.community)"}) {
+              addDiscussionComment(input: {discussionId: $discussionId, body: "This discussion was automatically locked because the community moved to a new site. Please join us at [khulnasoft.community](${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }})"}) {
                 comment {
                   body
                 }
