@@ -1,0 +1,77 @@
+name: Unanswered Discussions Digest
+# weekly list of recently closed discussions with no reply from a ladder
+# member; appended to the "Migration log" issue for maintainer triage
+
+on:
+  schedule:
+    - cron: '30 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  discussions: read
+  issues: write
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect unanswered discussions
+        id: collect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          since=$(date -u -d '7 days ago' +%Y-%m-%d)
+          members=$(cat ladder/members.yaml ladder/teams/*.yaml \
+            | grep '^- ' | sed 's/^- //' | sort -u | jq -R . | jq -s .)
+
+          gh api graphql \
+            -F q="repo:$GITHUB_REPOSITORY is:discussion is:closed updated:>=$since" \
+            -F members="$members" \
+            -f query='
+              query($q: String!, $members: [String!]) {
+                search(query: $q, type: DISCUSSION, first: 50) {
+                  nodes {
+                    ... on Discussion {
+                      title
+                      url
+                      updatedAt
+                      comments(last: 20) { nodes { author { login } } }
+                    }
+                  }
+                }
+              }
+            ' --jq '
+              [.data.search.nodes[]
+                | . as $d
+                | ([$d.comments.nodes[].author.login] | unique) as $authors
+                | select(($authors | map(. as $a | $members | index($a)) | any) | not)
+                | "- [\($d.title)](\($d.url)) — \($authors | join(", "))"'
+            > unanswered.txt
+
+          count=$(grep -c '^- \[' unanswered.txt || true)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          [ "$count" -gt 0 ] && cat unanswered.txt
+      - name: Post digest to migration log
+        if: steps.collect.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMUNITY_URL: ${{ vars.COMMUNITY_URL || 'https://khulnasoft.community' }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+            --search 'in:title "Migration log" is:open' \
+            --state open --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+              --title "Community migration log" \
+              --body "Auto-generated log of discussions posted to this repo since the migration to [khulnasoft.community]($COMMUNITY_URL). Maintainers triage these entries and route users to the right channel.")
+            num=$(echo "$url" | grep -oE '[0-9]+$')
+          fi
+          {
+            echo "## Unanswered discussions digest — $(date -u +%Y-%m-%d)"
+            echo
+            cat unanswered.txt
+          } > digest.md
+          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body-file digest.md

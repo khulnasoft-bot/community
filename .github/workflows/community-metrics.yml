@@ -1,0 +1,101 @@
+name: Community Metrics
+# weekly snapshot of discussion stats committed to metrics/YYYY-WW.json
+
+on:
+  schedule:
+    - cron: '0 10 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  discussions: read
+
+jobs:
+  metrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect metrics
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          owner=${GITHUB_REPOSITORY%/*}
+          name=${GITHUB_REPOSITORY#*/}
+          week=$(date -u +%G-W%V)
+          echo "week=$week" >> "$GITHUB_ENV"
+
+          count() {
+            gh api graphql \
+              -F q="$1" \
+              -f query='
+                query($q: String!) {
+                  search(query: $q, type: DISCUSSION, first: 100) {
+                    nodes { ... on Discussion { id } }
+                  }
+                }
+              ' --jq '.data.search.nodes | length'
+          }
+
+          cats=$(gh api graphql \
+            -f query="{ repository(owner: \"$owner\", name: \"$name\") { discussionCategories(first: 50) { nodes { slug } } } }" \
+            --jq '.data.repository.discussionCategories.nodes[].slug')
+
+          cat_counts="{}"
+          for c in $cats; do
+            n=$(count "repo:$GITHUB_REPOSITORY is:discussion category:$c")
+            cat_counts=$(jq --arg c "$c" --argjson n "$n" '. + {($c): $n}' <<< "$cat_counts")
+          done
+
+          since=$(date -u -d '90 days ago' +%Y-%m-%d)
+          median_hours=$(gh api graphql \
+            -F q="repo:$GITHUB_REPOSITORY is:discussion created:>=$since" \
+            -f query='
+              query($q: String!) {
+                search(query: $q, type: DISCUSSION, first: 50) {
+                  nodes {
+                    ... on Discussion {
+                      createdAt
+                      comments(first: 1) { nodes { createdAt } }
+                    }
+                  }
+                }
+              }
+            ' --jq '
+              [.data.search.nodes[]
+                | select(.comments.nodes | length > 0)
+                | (((.comments.nodes[0].createdAt | fromdateiso8601) -
+                    (.createdAt | fromdateiso8601)) / 3600)]
+              | sort
+              | if length == 0 then null else .[(length / 2 | floor)] end')
+
+          jq -n \
+            --arg week "$week" \
+            --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson total "$(count "repo:$GITHUB_REPOSITORY is:discussion")" \
+            --argjson closed "$(count "repo:$GITHUB_REPOSITORY is:discussion is:closed")" \
+            --argjson locked "$(count "repo:$GITHUB_REPOSITORY is:discussion is:locked")" \
+            --argjson answered "$(count "repo:$GITHUB_REPOSITORY is:discussion is:answered")" \
+            --argjson categories "$cat_counts" \
+            --argjson median_first_response_hours "$median_hours" \
+            '{
+              week: $week,
+              generated_at: $generated_at,
+              counts: {
+                total: $total,
+                closed: $closed,
+                locked: $locked,
+                answered: $answered,
+                by_category: $categories
+              },
+              median_first_response_hours: $median_first_response_hours
+            }' > "metrics/$week.json"
+          cat "metrics/$week.json"
+      - name: Commit metrics
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add metrics/
+          git diff --cached --quiet && exit 0
+          git commit -m "Add community metrics $week"
+          git push
